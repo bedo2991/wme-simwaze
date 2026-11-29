@@ -3378,12 +3378,14 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
     {
         const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
         const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+        const origPerfNowDesc = Object.getOwnPropertyDescriptor(performance, "now");
 
         const addedListeners = new Map<string, () => void>();
         const removedEvents: string[] = [];
         let audioCtxCreatedCount = 0;
         let resumeCount = 0;
         let oscStartCount = 0;
+        let fireSourceStartCount = 0;
         const mockActivation = { hasBeenActive: false, isActive: false };
 
         class MockAudioContext {
@@ -3449,7 +3451,9 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
                 return {
                     buffer: null,
                     connect: () => {},
-                    start: () => {},
+                    start: () => {
+                        fireSourceStartCount++;
+                    },
                 };
             }
         }
@@ -3476,8 +3480,13 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
                 configurable: true,
                 writable: true,
             });
+            Object.defineProperty(performance, "now", {
+                value: () => 50,
+                configurable: true,
+                writable: true,
+            });
 
-            // Simulate page reload with persisted soundEnabled=true and zero user interaction yet
+            // Simulate page reload at t=50ms (<220ms/<800ms cooldown) with zero user interaction yet
             const audio = new SimAudioEngine();
             audio.setEnabled(true);
             audio.playHorn(0, 1);
@@ -3502,7 +3511,9 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
             assertEqual(removedEvents.length, 3, "All one-shot gesture listeners are cleaned up");
 
             audio.playHorn(1, 2);
-            assertOk(oscStartCount >= 2, "Subsequent playHorn triggers oscillator pulses once unlocked");
+            assertOk(oscStartCount >= 2, "Subsequent playHorn triggers oscillator pulses once unlocked (even at t=50ms)");
+            audio.playFireIgnite();
+            assertEqual(fireSourceStartCount, 1, "Initial playFireIgnite plays once unlocked even at t=50ms (<800ms)");
         } finally {
             if (origWindowDesc) {
                 Object.defineProperty(globalThis, "window", origWindowDesc);
@@ -3513,6 +3524,11 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
                 Object.defineProperty(globalThis, "navigator", origNavigatorDesc);
             } else {
                 Reflect.deleteProperty(globalThis, "navigator");
+            }
+            if (origPerfNowDesc) {
+                Object.defineProperty(performance, "now", origPerfNowDesc);
+            } else {
+                Reflect.deleteProperty(performance, "now");
             }
         }
 

@@ -3,8 +3,8 @@ export class SimAudioEngine {
 
     private ctx: AudioContext | null = null;
     private fireBuffer: AudioBuffer | null = null;
-    private lastHornMs = 0;
-    private lastFireMs = 0;
+    private lastHornMs = -Infinity;
+    private lastFireMs = -Infinity;
     private enabled = false;
     private gestureUnlocked = false;
     private gestureListenersBound = false;
