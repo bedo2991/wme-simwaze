@@ -1,21 +1,91 @@
 export class SimAudioEngine {
+    private static readonly GESTURE_EVENTS = ["pointerdown", "keydown", "touchend"] as const;
+
     private ctx: AudioContext | null = null;
     private fireBuffer: AudioBuffer | null = null;
     private lastHornMs = 0;
     private lastFireMs = 0;
     private enabled = false;
+    private gestureUnlocked = false;
+    private gestureListenersBound = false;
+
+    private readonly onFirstGesture = (): void => {
+        this.gestureUnlocked = true;
+        this.unbindGestureListeners();
+        if (this.enabled) {
+            this.unlock();
+        }
+    };
+
+    constructor() {
+        if (typeof window !== "undefined" && !this.canStartAudio()) {
+            this.bindGestureListeners();
+        }
+    }
+
+    private bindGestureListeners(): void {
+        if (
+            this.gestureListenersBound ||
+            typeof window === "undefined" ||
+            typeof window.addEventListener !== "function"
+        ) {
+            return;
+        }
+        this.gestureListenersBound = true;
+        for (const ev of SimAudioEngine.GESTURE_EVENTS) {
+            window.addEventListener(ev, this.onFirstGesture, { capture: true, passive: true });
+        }
+    }
+
+    private unbindGestureListeners(): void {
+        if (
+            !this.gestureListenersBound ||
+            typeof window === "undefined" ||
+            typeof window.removeEventListener !== "function"
+        ) {
+            return;
+        }
+        this.gestureListenersBound = false;
+        for (const ev of SimAudioEngine.GESTURE_EVENTS) {
+            window.removeEventListener(ev, this.onFirstGesture, { capture: true });
+        }
+    }
+
+    private canStartAudio(): boolean {
+        if (this.gestureUnlocked) return true;
+        if (
+            typeof navigator !== "undefined" &&
+            "userActivation" in navigator &&
+            navigator.userActivation
+        ) {
+            if (navigator.userActivation.hasBeenActive) {
+                this.gestureUnlocked = true;
+                this.unbindGestureListeners();
+                return true;
+            }
+        }
+        return false;
+    }
 
     public setEnabled(enabled: boolean): void {
         this.enabled = enabled;
-        if (!enabled && this.ctx && this.ctx.state === "running") {
-            void this.ctx.suspend().catch(() => {});
-        } else if (enabled && this.ctx && this.ctx.state === "suspended") {
-            void this.ctx.resume().catch(() => {});
+        if (!enabled) {
+            if (this.ctx && this.ctx.state === "running") {
+                void this.ctx.suspend().catch(() => {});
+            }
+            return;
+        }
+        if (this.canStartAudio()) {
+            if (this.ctx && this.ctx.state === "suspended") {
+                void this.ctx.resume().catch(() => {});
+            }
+        } else {
+            this.bindGestureListeners();
         }
     }
 
     public unlock(): void {
-        if (!this.enabled || typeof window === "undefined") return;
+        if (!this.enabled || typeof window === "undefined" || !this.canStartAudio()) return;
         if (!this.ctx) {
             const AudioCtx =
                 window.AudioContext ||

@@ -14,6 +14,7 @@ import {
     WAZER_MOOD_URIS,
     YEAR_ROUND_MOOD_COUNT,
 } from "../src/assets/moods";
+import { SimAudioEngine } from "../src/audio";
 import { distanceMeters, sampleEdgePosition, WebMercatorProjector } from "../src/geo";
 import {
     buildRoadGraphFromRawData,
@@ -3365,6 +3366,151 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
         );
 
         console.log("PASS: Test 26 — Node closures on 2-way segments (SDK-first, W fallback, cross-streets & removal safety)");
+    }
+
+    // 27. SimAudioEngine defers AudioContext creation & resume until a user gesture on page reload
+    {
+        const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+        const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+        const addedListeners = new Map<string, () => void>();
+        const removedEvents: string[] = [];
+        let audioCtxCreatedCount = 0;
+        let resumeCount = 0;
+        let oscStartCount = 0;
+        const mockActivation = { hasBeenActive: false, isActive: false };
+
+        class MockAudioContext {
+            public state: AudioContextState = "suspended";
+            public currentTime = 0;
+            public sampleRate = 44100;
+            public destination = {};
+
+            constructor() {
+                audioCtxCreatedCount++;
+            }
+
+            public resume(): Promise<void> {
+                resumeCount++;
+                this.state = "running";
+                return Promise.resolve();
+            }
+
+            public suspend(): Promise<void> {
+                this.state = "suspended";
+                return Promise.resolve();
+            }
+
+            public createBiquadFilter() {
+                return {
+                    type: "lowpass",
+                    frequency: { setValueAtTime: () => {} },
+                    Q: { setValueAtTime: () => {} },
+                    connect: () => {},
+                };
+            }
+
+            public createGain() {
+                return {
+                    gain: {
+                        setValueAtTime: () => {},
+                        exponentialRampToValueAtTime: () => {},
+                    },
+                    connect: () => {},
+                };
+            }
+
+            public createOscillator() {
+                return {
+                    type: "triangle",
+                    frequency: { setValueAtTime: () => {} },
+                    connect: () => {},
+                    start: () => {
+                        oscStartCount++;
+                    },
+                    stop: () => {},
+                };
+            }
+
+            public createBuffer(_channels: number, length: number) {
+                return {
+                    sampleRate: this.sampleRate,
+                    getChannelData: () => new Float32Array(length),
+                };
+            }
+
+            public createBufferSource() {
+                return {
+                    buffer: null,
+                    connect: () => {},
+                    start: () => {},
+                };
+            }
+        }
+
+        const mockWindow = {
+            AudioContext: MockAudioContext,
+            addEventListener: (ev: string, fn: () => void) => {
+                addedListeners.set(ev, fn);
+            },
+            removeEventListener: (ev: string) => {
+                removedEvents.push(ev);
+                addedListeners.delete(ev);
+            },
+        };
+
+        try {
+            Object.defineProperty(globalThis, "window", {
+                value: mockWindow,
+                configurable: true,
+                writable: true,
+            });
+            Object.defineProperty(globalThis, "navigator", {
+                value: { userActivation: mockActivation },
+                configurable: true,
+                writable: true,
+            });
+
+            // Simulate page reload with persisted soundEnabled=true and zero user interaction yet
+            const audio = new SimAudioEngine();
+            audio.setEnabled(true);
+            audio.playHorn(0, 1);
+            audio.playFireIgnite();
+
+            assertEqual(
+                audioCtxCreatedCount,
+                0,
+                "AudioContext is not created before user gesture even with soundEnabled=true"
+            );
+            assertEqual(resumeCount, 0, "AudioContext.resume() is not called before user gesture");
+            assertEqual(addedListeners.size, 3, "Three gesture listeners are bound awaiting first interaction");
+
+            // First user interaction unlocks AudioContext and cleans up listeners
+            mockActivation.hasBeenActive = true;
+            const onPointerDown = addedListeners.get("pointerdown");
+            assertOk(onPointerDown, "pointerdown listener is registered");
+            onPointerDown();
+
+            assertEqual(audioCtxCreatedCount, 1, "AudioContext is created once after user gesture");
+            assertEqual(resumeCount, 1, "AudioContext is resumed after user gesture");
+            assertEqual(removedEvents.length, 3, "All one-shot gesture listeners are cleaned up");
+
+            audio.playHorn(1, 2);
+            assertOk(oscStartCount >= 2, "Subsequent playHorn triggers oscillator pulses once unlocked");
+        } finally {
+            if (origWindowDesc) {
+                Object.defineProperty(globalThis, "window", origWindowDesc);
+            } else {
+                Reflect.deleteProperty(globalThis, "window");
+            }
+            if (origNavigatorDesc) {
+                Object.defineProperty(globalThis, "navigator", origNavigatorDesc);
+            } else {
+                Reflect.deleteProperty(globalThis, "navigator");
+            }
+        }
+
+        console.log("PASS: Test 27 — SimAudioEngine defers AudioContext creation until user gesture");
     }
 
     console.log("ALL SIMWAZE TESTS PASSED");
