@@ -54,6 +54,7 @@ export interface BuildTransitionsParams {
     directTurnsByKey: Map<string, Turn>;
     pathTurns: Turn[];
     closedTurns: Set<string>;
+    closedNodes: Set<number>;
     fallbackTurnAllowed?: Map<string, boolean>;
     evalDt: EvalDateTime;
     cosLat: number;
@@ -71,6 +72,7 @@ export function buildNodeTransitions(params: BuildTransitionsParams): void {
         directTurnsByKey,
         pathTurns,
         closedTurns,
+        closedNodes,
         fallbackTurnAllowed,
         evalDt,
         cosLat,
@@ -121,7 +123,16 @@ export function buildNodeTransitions(params: BuildTransitionsParams): void {
         }
         chain.push(lastEdgeId);
 
-        const allowed = pt.isAllowed && !isTurnBlockedAt(pt, evalDt);
+        let crossesClosedNode = false;
+        for (let i = 0; i < chain.length - 1; i++) {
+            const stepFrom = edges.get(chain[i]);
+            if (stepFrom?.toNodeId != null && closedNodes.has(stepFrom.toNodeId)) {
+                crossesClosedNode = true;
+                break;
+            }
+        }
+
+        const allowed = pt.isAllowed && !crossesClosedNode && !isTurnBlockedAt(pt, evalDt);
         if (allowed) {
             edgesWithAllowedPathTurn.add(firstEdgeId);
             for (let i = 0; i < chain.length - 1; i++) {
@@ -137,6 +148,7 @@ export function buildNodeTransitions(params: BuildTransitionsParams): void {
         const outgoingEdges = edgesLeavingNode.get(nodeId) ?? [];
         const nodeObj = nodes.get(nodeId);
         const isRoundaboutNode = roundaboutNodeIds.has(nodeId);
+        const isNodeClosed = closedNodes.has(nodeId);
 
         for (const inEdge of incomingEdges) {
             const transitions = outgoing.get(inEdge.id)!;
@@ -159,7 +171,7 @@ export function buildNodeTransitions(params: BuildTransitionsParams): void {
                 const hasTurnClosure = closedTurns.has(`${inEdge.segmentId}->${outEdge.segmentId}`);
                 const hasTurnRestriction = turnRecord ? isTurnBlockedAt(turnRecord, evalDt) : false;
 
-                if (outEdge.isClosed || hasTurnClosure) {
+                if (outEdge.isClosed || hasTurnClosure || isNodeClosed) {
                     transitions.push({
                         toEdgeId: outEdge.id,
                         toEdgeIndex: outEdge.index,

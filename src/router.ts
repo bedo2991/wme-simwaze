@@ -188,6 +188,7 @@ function edgeTravelCost(edge: DirectedEdge, occupancy: ReadonlyMap<string, numbe
 }
 
 function buildTerminalBugMessage(
+    graph: RoadGraph,
     fromEdge: DirectedEdge,
     toEdge: DirectedEdge,
     transition: DiagnosticTransition
@@ -206,16 +207,27 @@ function buildTerminalBugMessage(
                 message: `Disconnected node${gap} between ${fromEdge.streetName} and ${toEdge.streetName}`,
             };
         }
-        case "ROAD_CLOSURE":
+        case "ROAD_CLOSURE": {
+            const isNodeClosure =
+                !toEdge.isClosed &&
+                transition.viaNodeId != null &&
+                graph.closedNodeIds.has(transition.viaNodeId);
+            const ownerSegId =
+                isNodeClosure && transition.viaNodeId != null
+                    ? (graph.closedNodeSourceSeg.get(transition.viaNodeId) ?? toEdge.segmentId)
+                    : toEdge.segmentId;
             return {
                 kind: "ROAD_CLOSURE",
                 nodeId: transition.viaNodeId,
-                segmentId: toEdge.segmentId,
+                segmentId: ownerSegId,
                 targetSegmentId: fromEdge.segmentId,
                 lon: endLon,
                 lat: endLat,
-                message: `Road closure on ${toEdge.streetName} blocks route from ${fromEdge.streetName}`,
+                message: isNodeClosure
+                    ? `Node closure blocks intersection from ${fromEdge.streetName} to ${toEdge.streetName}`
+                    : `Road closure on ${toEdge.streetName} blocks route from ${fromEdge.streetName}`,
             };
+        }
         case "DEAD_END":
             return {
                 kind: "DEAD_END",
@@ -427,7 +439,7 @@ export function findRoute(
                 }
                 return {
                     routeEdgeIds: truncatedIds,
-                    terminalBug: buildTerminalBugMessage(fromEdge, toEdge, trans),
+                    terminalBug: buildTerminalBugMessage(graph, fromEdge, toEdge, trans),
                 };
             }
         }
@@ -469,7 +481,7 @@ export function findRoute(
     if (illegalCandidate) {
         const target = edgeList[illegalCandidate.toEdgeIndex];
         terminalBug = target
-            ? buildTerminalBugMessage(bestEdge, target, illegalCandidate)
+            ? buildTerminalBugMessage(graph, bestEdge, target, illegalCandidate)
             : {
                   kind: illegalCandidate.bugKind ?? "DEAD_END",
                   nodeId: bestEdge.toNodeId,

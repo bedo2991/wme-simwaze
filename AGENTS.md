@@ -14,6 +14,7 @@ Userscript for the Waze Map Editor (WME) that turns the static map into a live t
    - Under `AsyncWmeSDK`, SDK calls (`DataModel`, `Editing`, `Map`, `Settings`, `Shortcuts`, `LayerSwitcher`, `Sidebar`, `Events.trackDataModelEvents`) return `Promise`s and must be `await`ed (`Events.on`, `Events.off`, `getSDKVersion()`, and `getWMEVersion()` remain synchronous).
 2. **Zero Legacy Globals (`W`, `OpenLayers`, `I18n`, `WazeWrap`):**
    - Never use deprecated or legacy WME globals. All map, data model, selection, layer switcher, shortcut, and event interactions use `wmeSDK`.
+   - **Single Guarded Exception:** Until WME SDK exposes node-level closure flags (`fromNodeClosed` / `toNodeClosed` or `Node.isClosed`) on read models, [`extractLegacyWNodeClosures`](./src/graph.ts) checks SDK properties first and falls back to optional-chained `W?.model?.roadClosures` / `W?.models?.roadClosures` inside `try/catch` so missing `W` or changed sub-objects never break execution.
 3. **Self-Contained Mood Sprites:**
    - Waze mood icons are embedded as compact PNG data URIs in [`src/assets/moods.ts`](./src/assets/moods.ts) via [`scripts/fetch-moods.py`](./scripts/fetch-moods.py) so canvas rendering never depends on expiring URLs or cross-origin image headers.
 

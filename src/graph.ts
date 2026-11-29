@@ -47,6 +47,17 @@ import {
 
 export { computeTurnDeflectionDeg, describeBugKind };
 
+export interface NodeClosureInput {
+    id?: string;
+    segmentId: number;
+    isForward: boolean;
+    fromNodeClosed: boolean;
+    toNodeClosed?: boolean;
+    status: RoadClosure["status"];
+    startDate: string | null;
+    endDate: string | null;
+}
+
 export interface RawGraphInput {
     segments: Segment[];
     nodes: WmeNode[];
@@ -64,6 +75,7 @@ export interface RawGraphInput {
     closuresLayerVisible?: boolean;
     roadClosuresFailed?: boolean;
     turnClosuresFailed?: boolean;
+    nodeClosures?: NodeClosureInput[];
 }
 
 const MPH_TO_KMH = 1.609344;
@@ -124,9 +136,109 @@ async function safeSdkValue<T>(fn: () => Promise<T> | T, fallback: T, label: str
     }
 }
 
+export function hasSdkNodeClosureProperty(roadClosures: readonly RoadClosure[]): boolean {
+    for (const rc of roadClosures) {
+        const rec = rc as unknown as Record<string, unknown> | null;
+        if (!rec || typeof rec !== "object") continue;
+        if (typeof rec.fromNodeClosed === "boolean" || typeof rec.toNodeClosed === "boolean") {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Fallback reader for legacy `W.model.roadClosures` / `W.models.roadClosures` when the
+ * WME SDK `RoadClosure` read model does not yet expose `fromNodeClosed`.
+ * Fully guarded against missing/changed `W` globals so script execution cannot break.
+ */
+export function extractLegacyWNodeClosures(explicitW?: unknown): NodeClosureInput[] {
+    try {
+        const g = globalThis as Record<string, unknown>;
+        const unsafeWin = g.unsafeWindow as Record<string, unknown> | undefined;
+        const wObj = explicitW !== undefined ? explicitW : (g.W ?? unsafeWin?.W);
+        if (!wObj || typeof wObj !== "object") return [];
+
+        const wRec = wObj as Record<string, unknown>;
+        const model = wRec.model as Record<string, unknown> | undefined;
+        const models = wRec.models as Record<string, unknown> | undefined;
+        const rcModel = (model?.roadClosures ?? models?.roadClosures) as
+            | Record<string, unknown>
+            | undefined;
+        if (!rcModel || typeof rcModel !== "object") return [];
+
+        let rawItems: unknown;
+        if (typeof rcModel.getObjectArray === "function") {
+            rawItems = (rcModel.getObjectArray as () => unknown)();
+        } else if (rcModel.objects && typeof rcModel.objects === "object") {
+            rawItems = Object.values(rcModel.objects as Record<string, unknown>);
+        }
+        if (!Array.isArray(rawItems)) return [];
+
+        const out: NodeClosureInput[] = [];
+        for (const item of rawItems) {
+            try {
+                if (!item || typeof item !== "object") continue;
+                const itemRec = item as Record<string, unknown>;
+                const attrs = (
+                    typeof itemRec.attributes === "object" && itemRec.attributes !== null
+                        ? itemRec.attributes
+                        : itemRec
+                ) as Record<string, unknown>;
+
+                if (typeof attrs.closureType === "string" && attrs.closureType !== "SEGMENT") {
+                    continue;
+                }
+                const fromNodeClosed = attrs.fromNodeClosed === true;
+                const toNodeClosed = attrs.toNodeClosed === true;
+                if (!fromNodeClosed && !toNodeClosed) continue;
+
+                const segmentId = Number(attrs.segID ?? attrs.segmentId);
+                if (!Number.isFinite(segmentId) || segmentId <= 0) continue;
+
+                const isForward =
+                    typeof attrs.forward === "boolean"
+                        ? attrs.forward
+                        : typeof attrs.isForward === "boolean"
+                          ? attrs.isForward
+                          : null;
+                if (isForward === null) continue;
+
+                const id = attrs.id != null ? String(attrs.id) : undefined;
+                const status = (
+                    typeof attrs.closureStatus === "string"
+                        ? attrs.closureStatus
+                        : typeof attrs.status === "string"
+                          ? attrs.status
+                          : "ACTIVE"
+                ) as RoadClosure["status"];
+                const startDate = typeof attrs.startDate === "string" ? attrs.startDate : null;
+                const endDate = typeof attrs.endDate === "string" ? attrs.endDate : null;
+
+                out.push({
+                    id,
+                    segmentId,
+                    isForward,
+                    fromNodeClosed,
+                    toNodeClosed,
+                    status,
+                    startDate,
+                    endDate,
+                });
+            } catch {
+                // Skip malformed or partially-removed closure model entry
+            }
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
 export async function fetchRawGraphData(
     wmeSDK: AsyncWmeSDK,
-    evalTimestamp: string | null = null
+    evalTimestamp: string | null = null,
+    legacyW?: unknown
 ): Promise<RawGraphInput> {
     const [
         segments,
@@ -159,6 +271,8 @@ export async function fetchRawGraphData(
     ]);
     const roadClosures = roadClosuresRes.items;
     const turnClosures = turnClosuresRes.items;
+    const sdkProvidesNodeClosures = hasSdkNodeClosureProperty(roadClosures);
+    const nodeClosures = sdkProvidesNodeClosures ? [] : extractLegacyWNodeClosures(legacyW);
 
     const turnLookup = new Set<string>();
     for (const t of turns) {
@@ -275,14 +389,16 @@ export async function fetchRawGraphData(
         closuresLayerVisible,
         roadClosuresFailed: roadClosuresRes.failed,
         turnClosuresFailed: turnClosuresRes.failed,
+        nodeClosures,
     };
 }
 
 export async function buildRoadGraphFromSDK(
     wmeSDK: AsyncWmeSDK,
-    evalTimestamp: string | null = null
+    evalTimestamp: string | null = null,
+    legacyW?: unknown
 ): Promise<RoadGraph> {
-    const raw = await fetchRawGraphData(wmeSDK, evalTimestamp);
+    const raw = await fetchRawGraphData(wmeSDK, evalTimestamp, legacyW);
     return buildRoadGraphFromRawData(raw);
 }
 
@@ -304,12 +420,51 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
     // Index active road closures by directed edge ID for the selected timestamp
     const closedEdges = new Set<string>();
     const segmentsWithClosureRecords = new Set<number>();
+    const sdkClosureById = new Map<string, RoadClosure>();
+    const pendingNodeClosures: Array<{
+        segmentId: number;
+        isForward: boolean;
+        fromNodeClosed: boolean;
+        toNodeClosed: boolean;
+    }> = [];
+
     for (const rc of raw.roadClosures) {
+        if (typeof rc.id === "string" && rc.id) {
+            sdkClosureById.set(rc.id, rc);
+        }
         const segId = Number(rc.segmentId);
         if (!Number.isFinite(segId)) continue;
         segmentsWithClosureRecords.add(segId);
         if (!isClosureActiveAt(rc, evalDt)) continue;
         closedEdges.add(`${segId}:${rc.isForward ? "F" : "R"}`);
+
+        const rcRec = rc as unknown as Record<string, unknown>;
+        const sdkFromClosed = rcRec.fromNodeClosed === true;
+        const sdkToClosed = rcRec.toNodeClosed === true;
+        if (sdkFromClosed || sdkToClosed) {
+            pendingNodeClosures.push({
+                segmentId: segId,
+                isForward: Boolean(rc.isForward),
+                fromNodeClosed: sdkFromClosed,
+                toNodeClosed: sdkToClosed,
+            });
+        }
+    }
+
+    if (!hasSdkNodeClosureProperty(raw.roadClosures) && raw.nodeClosures) {
+        for (const nc of raw.nodeClosures) {
+            const segId = Number(nc.segmentId);
+            if (!Number.isFinite(segId) || segId <= 0) continue;
+            segmentsWithClosureRecords.add(segId);
+            const refClosure = (nc.id ? sdkClosureById.get(nc.id) : undefined) ?? nc;
+            if (!isClosureActiveAt(refClosure, evalDt)) continue;
+            pendingNodeClosures.push({
+                segmentId: segId,
+                isForward: Boolean(nc.isForward),
+                fromNodeClosed: Boolean(nc.fromNodeClosed),
+                toNodeClosed: Boolean(nc.toNodeClosed),
+            });
+        }
     }
 
     // Index active turn closures by "fromSegId->toSegId" for the selected timestamp
@@ -377,6 +532,38 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
     const refLat = bounds ? (bounds[1] + bounds[3]) * 0.5 : 0;
     const cosLat = Math.max(0.1, Math.cos(refLat * DEG_TO_RAD));
     const metersPerDegLon = METERS_PER_DEG_LAT * cosLat;
+
+    const closedNodeIds = new Set<number>();
+    const closedNodeSourceSeg = new Map<number, number>();
+    if (!evalDt.isCustom) {
+        for (const n of raw.nodes) {
+            if ((n as unknown as Record<string, unknown>).isClosed === true) {
+                closedNodeIds.add(n.id);
+            }
+        }
+    }
+    for (const pnc of pendingNodeClosures) {
+        const seg = segById.get(pnc.segmentId);
+        if (!seg) continue;
+        if (pnc.fromNodeClosed) {
+            const nid = pnc.isForward ? seg.fromNodeId : seg.toNodeId;
+            if (nid != null) {
+                closedNodeIds.add(nid);
+                if (!closedNodeSourceSeg.has(nid)) {
+                    closedNodeSourceSeg.set(nid, seg.id);
+                }
+            }
+        }
+        if (pnc.toNodeClosed) {
+            const nid = pnc.isForward ? seg.toNodeId : seg.fromNodeId;
+            if (nid != null) {
+                closedNodeIds.add(nid);
+                if (!closedNodeSourceSeg.has(nid)) {
+                    closedNodeSourceSeg.set(nid, seg.id);
+                }
+            }
+        }
+    }
 
     for (const n of raw.nodes) {
         let totalLanes = 0;
@@ -641,7 +828,7 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
             ) {
                 spawnWeight *= profile.isHighwaySpawn ? 2.5 : 1.6;
             }
-            if (isClosed) {
+            if (isClosed || (fromNodeId != null && closedNodeIds.has(fromNodeId))) {
                 spawnWeight = 0;
             }
 
@@ -742,6 +929,7 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
         directTurnsByKey,
         pathTurns,
         closedTurns,
+        closedNodes: closedNodeIds,
         fallbackTurnAllowed: raw.fallbackTurnAllowed,
         evalDt,
         cosLat,
@@ -777,6 +965,8 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
         cosLat,
         bounds,
         viewportBBox: raw.viewportBBox ?? null,
+        closedNodeIds,
+        closedNodeSourceSeg,
     };
 }
 

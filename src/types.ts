@@ -147,6 +147,8 @@ export interface RoadGraph {
     cosLat: number;
     bounds: [number, number, number, number] | null;
     viewportBBox: [number, number, number, number] | null;
+    closedNodeIds: Set<number>;
+    closedNodeSourceSeg: Map<number, number>;
 }
 
 export interface TerminalBug {

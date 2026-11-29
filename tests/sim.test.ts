@@ -15,7 +15,13 @@ import {
     YEAR_ROUND_MOOD_COUNT,
 } from "../src/assets/moods";
 import { distanceMeters, sampleEdgePosition, WebMercatorProjector } from "../src/geo";
-import { buildRoadGraphFromRawData, buildRoadGraphFromSDK, RawGraphInput } from "../src/graph";
+import {
+    buildRoadGraphFromRawData,
+    buildRoadGraphFromSDK,
+    extractLegacyWNodeClosures,
+    hasSdkNodeClosureProperty,
+    RawGraphInput,
+} from "../src/graph";
 import { WME_ROAD_TYPE as ROAD_TYPE } from "../src/roadProfiles";
 import { findRoute, hasEnabledOutgoingTurn } from "../src/router";
 import { ScreensaverController } from "../src/screensaver";
@@ -3056,6 +3062,309 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
         assertTurn10To11Closed(stringIdGraph, "String IDs");
 
         console.log("PASS: Test 25 — Roundabout turn closure keeps segments open across layer off, throws & string IDs");
+    }
+
+    // 26. Node closures on 2-way segments (SDK-first, W fallback, cross-street blocking, custom time & W removal safety)
+    {
+        // Approach Seg 0 (Node 0 -> Node 1) branches at Node 1 into open cross-street Via del Ponte
+        // Seg 1 (Node 1 -> Node 100) -> Seg 2 (Node 100 -> Node 2) -> Exit Seg 6 (Node 2 -> Node 4),
+        // meeting closed 2-way side street Seg 3 (Node 100 <-> Node 101).
+        // Optional detour Seg 4 -> Seg 5 connects Node 1 -> Node 3 -> Node 2.
+        const makeIntersectionSegs = (withDetour: boolean): Segment[] => {
+            const segs: Segment[] = [
+                makeSegment(10, [[11.999, 45.001], [12.0, 45.001]], {
+                    roadType: ROAD_TYPE.PRIMARY_STREET,
+                    fromNodeId: 10,
+                    toNodeId: 1,
+                    isTwoWay: true,
+                }),
+                makeSegment(1, [[12.0, 45.001], [12.001, 45.0]], {
+                    roadType: ROAD_TYPE.PRIMARY_STREET,
+                    fromNodeId: 1,
+                    toNodeId: 100,
+                    isTwoWay: true,
+                }),
+                makeSegment(2, [[12.001, 45.0], [12.002, 44.999]], {
+                    roadType: ROAD_TYPE.PRIMARY_STREET,
+                    fromNodeId: 100,
+                    toNodeId: 2,
+                    isTwoWay: true,
+                }),
+                makeSegment(6, [[12.002, 44.999], [12.003, 44.999]], {
+                    roadType: ROAD_TYPE.PRIMARY_STREET,
+                    fromNodeId: 2,
+                    toNodeId: 4,
+                    isTwoWay: true,
+                }),
+                makeSegment(3, [[12.001, 45.0], [12.002, 45.001]], {
+                    roadType: ROAD_TYPE.STREET,
+                    fromNodeId: 100,
+                    toNodeId: 101,
+                    isTwoWay: true,
+                    hasClosures: true,
+                }),
+            ];
+            if (withDetour) {
+                segs.push(
+                    makeSegment(4, [[12.0, 45.001], [12.001, 44.999]], {
+                        roadType: ROAD_TYPE.STREET,
+                        fromNodeId: 1,
+                        toNodeId: 3,
+                        isTwoWay: true,
+                    }),
+                    makeSegment(5, [[12.001, 44.999], [12.002, 44.999]], {
+                        roadType: ROAD_TYPE.STREET,
+                        fromNodeId: 3,
+                        toNodeId: 2,
+                        isTwoWay: true,
+                    })
+                );
+            }
+            return segs;
+        };
+
+        const makeIntersectionNodes = (withDetour: boolean): WmeNode[] => [
+            makeNode(10, 11.999, 45.001, [10]),
+            makeNode(1, 12.0, 45.001, withDetour ? [10, 1, 4] : [10, 1]),
+            makeNode(100, 12.001, 45.0, [1, 2, 3]),
+            makeNode(2, 12.002, 44.999, withDetour ? [2, 5, 6] : [2, 6]),
+            makeNode(4, 12.003, 44.999, [6]),
+            makeNode(101, 12.002, 45.001, [3]),
+            ...(withDetour ? [makeNode(3, 12.001, 44.999, [4, 5])] : []),
+        ];
+
+        const intersectionStreets: Street[] = [
+            makeStreet(10, "Via del PonteApproach"),
+            makeStreet(1, "Via del Ponte N"),
+            makeStreet(2, "Via del Ponte S"),
+            makeStreet(6, "Via del Ponte Exit"),
+            makeStreet(3, "Side St"),
+            makeStreet(4, "Detour W"),
+            makeStreet(5, "Detour S"),
+        ];
+
+        const makeClosureRecord = (
+            overrides: Partial<RoadClosure> & { fromNodeClosed?: boolean; toNodeClosed?: boolean } = {}
+        ): RoadClosure =>
+            ({
+                id: "rc-3",
+                segmentId: 3,
+                isForward: true,
+                isPermanent: false,
+                startDate: "2026-10-01 14:07",
+                endDate: "2027-05-31 23:59",
+                status: "ACTIVE",
+                description: "Solo residenti",
+                trafficEventId: null,
+                attributions: [],
+                modificationData: { createdBy: null, createdOn: null, updatedBy: null, updatedOn: null },
+                ...overrides,
+            }) as RoadClosure;
+
+        const makeSdkWithClosure = (withDetour: boolean, closure: RoadClosure): AsyncWmeSDK =>
+            ({
+                DataModel: {
+                    Segments: { getAll: async () => makeIntersectionSegs(withDetour) },
+                    Nodes: { getAll: async () => makeIntersectionNodes(withDetour) },
+                    Turns: { getAll: async () => [], isTurnAllowed: async () => true },
+                    RoadClosures: { getAll: async () => [closure] },
+                    TurnClosures: { getAll: async () => [] },
+                    Streets: { getAll: async () => intersectionStreets },
+                    Countries: { getTopCountry: async () => ({ isLeftHandTraffic: false }) },
+                    PermanentHazards: { getAll: async () => [] },
+                },
+                Settings: { getUserSettings: async () => ({ isImperial: false }) },
+                Map: { getMapExtent: async () => [11.9985, 44.998, 12.004, 45.002] },
+                LayerSwitcher: { getWMELayerVisibility: async () => true },
+            }) as unknown as AsyncWmeSDK;
+
+        // Subtest A: SDK property present (fromNodeClosed) -> uses SDK without touching W
+        const throwingLegacyW = {
+            get model() {
+                throw new Error("W.model must not be read when SDK already exposes fromNodeClosed");
+            },
+        };
+        const sdkGraphFwd = await buildRoadGraphFromSDK(
+            makeSdkWithClosure(true, makeClosureRecord({ isForward: true, fromNodeClosed: true })),
+            "2026-11-29T16:30",
+            throwingLegacyW
+        );
+        assertOk(sdkGraphFwd.closedNodeIds.has(100), "SDK fromNodeClosed + isForward=true closes Node 100");
+        assertEqual(sdkGraphFwd.edges.get("1:F")!.isClosed, false, "Cross-street Seg 1 stays open");
+        assertEqual(sdkGraphFwd.edges.get("2:F")!.isClosed, false, "Cross-street Seg 2 stays open");
+        const sdkDetour = findRoute(sdkGraphFwd, "10:F", "6:F", new Map());
+        assertOk(sdkDetour, "Detour route found around SDK-closed Node 100");
+        assertEqual(sdkDetour.terminalBug, null, "No bug when detour avoids closed Node 100");
+        assertEqual(
+            sdkDetour.routeEdgeIds.join(","),
+            "10:F,4:F,5:F,6:F",
+            "Cross-street traffic detours around closed Node 100 instead of crossing it"
+        );
+
+        const sdkGraphRev = await buildRoadGraphFromSDK(
+            makeSdkWithClosure(true, makeClosureRecord({ isForward: false, fromNodeClosed: true })),
+            "2026-11-29T16:30",
+            throwingLegacyW
+        );
+        assertOk(sdkGraphRev.closedNodeIds.has(101), "SDK fromNodeClosed + isForward=false closes Node 101");
+        assertEqual(sdkGraphRev.closedNodeIds.has(100), false, "Node 100 remains open when B->A closure closes B");
+        const sdkStraight = findRoute(sdkGraphRev, "10:F", "6:F", new Map());
+        assertOk(sdkStraight, "Straight cross-street route succeeds when only Node 101 is closed");
+        assertEqual(sdkStraight.routeEdgeIds.join(","), "10:F,1:F,2:F,6:F", "Cross-street crosses Node 100 cleanly");
+
+        // Subtest B: Legacy W fallback (both W.model.roadClosures.getObjectArray() & W.models.roadClosures.objects)
+        const baseSdkClosure = makeClosureRecord(); // no fromNodeClosed on SDK object yet
+        assertEqual(
+            hasSdkNodeClosureProperty([baseSdkClosure]),
+            false,
+            "Current SDK RoadClosure without fromNodeClosed triggers fallback"
+        );
+
+        const mockLegacyModelW = {
+            model: {
+                roadClosures: {
+                    getObjectArray: () => [
+                        {
+                            attributes: {
+                                id: "rc-3",
+                                closureStatus: "ACTIVE",
+                                closureType: "SEGMENT",
+                                startDate: "2026-10-01 14:07",
+                                endDate: "2027-05-31 23:59",
+                                forward: true,
+                                fromNodeClosed: true,
+                                fromSegID: 0,
+                                toSegID: 0,
+                                segID: 3,
+                                get geometry() {
+                                    throw new Error("Lazy .geometry getter must never be touched");
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        };
+
+        const mockLegacyModelsW = {
+            models: {
+                roadClosures: {
+                    objects: {
+                        "rc-3": {
+                            attributes: {
+                                id: "rc-3",
+                                closureStatus: "ACTIVE",
+                                closureType: "SEGMENT",
+                                startDate: "2026-10-01 14:07",
+                                endDate: "2027-05-31 23:59",
+                                forward: true,
+                                fromNodeClosed: true,
+                                fromSegID: 0,
+                                toSegID: 0,
+                                segID: 3,
+                            },
+                        },
+                    },
+                },
+            },
+        };
+
+        const wDetourGraph = await buildRoadGraphFromSDK(
+            makeSdkWithClosure(true, baseSdkClosure),
+            "2026-11-29T16:30",
+            mockLegacyModelW
+        );
+        assertOk(wDetourGraph.closedNodeIds.has(100), "W.model fallback closes Node 100 without touching .geometry");
+        assertEqual(
+            findRoute(wDetourGraph, "10:F", "6:F", new Map())?.routeEdgeIds.join(","),
+            "10:F,4:F,5:F,6:F",
+            "Cross-street traffic detours around Node 100 using W.model fallback"
+        );
+
+        // Also verify W.models.roadClosures.objects form
+        const wModelsGraph = await buildRoadGraphFromSDK(
+            makeSdkWithClosure(true, baseSdkClosure),
+            "2026-11-29T16:30",
+            mockLegacyModelsW
+        );
+        assertOk(wModelsGraph.closedNodeIds.has(100), "W.models.roadClosures.objects fallback closes Node 100");
+
+        // Without detour, Via del Ponte traffic stops right before closed Node 100 with ROAD_CLOSURE on owning seg 3
+        const wNoDetourGraph = await buildRoadGraphFromSDK(
+            makeSdkWithClosure(false, baseSdkClosure),
+            "2026-11-29T16:30",
+            mockLegacyModelW
+        );
+        const blockedCross = findRoute(wNoDetourGraph, "10:F", "6:F", new Map());
+        assertOk(blockedCross, "Diagnostic route to blocked Node 100 found");
+        assertEqual(blockedCross.routeEdgeIds.join(","), "10:F,1:F", "Stops before entering closed Node 100");
+        assertEqual(blockedCross.terminalBug?.kind, "ROAD_CLOSURE", "Closed node flagged as ROAD_CLOSURE");
+        assertEqual(blockedCross.terminalBug?.nodeId, 100, "Bug points to closed Node 100");
+        assertEqual(blockedCross.terminalBug?.segmentId, 3, "Bug selects owning closed Seg 3");
+
+        // Custom evalTimestamp after endDate ("2027-06-05T10:00") leaves Node 100 open
+        const wExpiredGraph = await buildRoadGraphFromSDK(
+            makeSdkWithClosure(false, baseSdkClosure),
+            "2027-06-05T10:00",
+            mockLegacyModelW
+        );
+        assertEqual(wExpiredGraph.closedNodeIds.has(100), false, "Expired node closure leaves Node 100 open");
+        assertEqual(
+            findRoute(wExpiredGraph, "10:F", "6:F", new Map())?.routeEdgeIds.join(","),
+            "10:F,1:F,2:F,6:F",
+            "Traffic crosses Node 100 freely after closure endDate"
+        );
+
+        // Subtest C: Resilience when W or its sub-objects are removed or throw
+        assertDeepEqual(extractLegacyWNodeClosures(undefined), [], "W=undefined safely returns []");
+        assertDeepEqual(extractLegacyWNodeClosures(null), [], "W=null safely returns []");
+        assertDeepEqual(extractLegacyWNodeClosures({}), [], "Empty W safely returns []");
+        assertDeepEqual(extractLegacyWNodeClosures({ model: null }), [], "W.model=null safely returns []");
+        assertDeepEqual(
+            extractLegacyWNodeClosures({
+                models: {
+                    roadClosures: {
+                        getObjectArray: () => {
+                            throw new Error("removed");
+                        },
+                    },
+                },
+            }),
+            [],
+            "Throwing getObjectArray safely returns []"
+        );
+        assertDeepEqual(
+            extractLegacyWNodeClosures({
+                model: {
+                    roadClosures: {
+                        getObjectArray: () => [
+                            null,
+                            {
+                                get attributes() {
+                                    throw new Error("bad entry");
+                                },
+                            },
+                        ],
+                    },
+                },
+            }),
+            [],
+            "Malformed items & throwing attribute getters safely return []"
+        );
+
+        const missingWGraph = await buildRoadGraphFromSDK(
+            makeSdkWithClosure(true, baseSdkClosure),
+            "2026-11-29T16:30",
+            undefined
+        );
+        assertEqual(missingWGraph.closedNodeIds.size, 0, "Missing W never throws and defaults closedNodeIds to empty");
+        assertEqual(
+            findRoute(missingWGraph, "10:F", "6:F", new Map())?.routeEdgeIds.join(","),
+            "10:F,1:F,2:F,6:F",
+            "Routing works cleanly when W is unavailable"
+        );
+
+        console.log("PASS: Test 26 — Node closures on 2-way segments (SDK-first, W fallback, cross-streets & removal safety)");
     }
 
     console.log("ALL SIMWAZE TESTS PASSED");
