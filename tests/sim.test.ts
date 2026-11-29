@@ -28,7 +28,13 @@ import { findRoute, hasEnabledOutgoingTurn } from "../src/router";
 import { ScreensaverController } from "../src/screensaver";
 import { TrafficSimulator } from "../src/simulator";
 import { isSantaMoodSeason, resolveEvalDateTime } from "../src/timeEval";
-import { computeBumpBounce, DEFAULT_SIM_SETTINGS, MIN_SIM_ZOOM } from "../src/types";
+import {
+    computeBumpBounce,
+    DEFAULT_SIM_SETTINGS,
+    MIN_SIM_ZOOM,
+    parsePersistedSettings,
+    serializePersistedSettings,
+} from "../src/types";
 
 function assertOk(cond: unknown, msg: string): asserts cond {
     if (!cond) {
@@ -3511,6 +3517,301 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
         }
 
         console.log("PASS: Test 27 — SimAudioEngine defers AudioContext creation until user gesture");
+    }
+
+    // 28. Roundabout 1-way exit flare + inactive/against-traffic closures never trigger false node closures
+    {
+        const segs: Segment[] = [
+            // Southern 2-way approach ending at Node 100 (Node A); driving N is 1:R
+            makeSegment(1, [[12.001, 45.001], [12.001, 44.999]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 100,
+                toNodeId: 101,
+                isTwoWay: true,
+                isAtoB: true,
+                isBtoA: true,
+            }),
+            // Open east dead-end stub connected to Node 100
+            makeSegment(2, [[12.001, 45.001], [12.0014, 45.0011]], {
+                roadType: ROAD_TYPE.ALLEY,
+                fromNodeId: 100,
+                toNodeId: 102,
+                isTwoWay: true,
+                isAtoB: true,
+                isBtoA: true,
+            }),
+            // Open 1-way right entry flare (Node 100 -> Node 201)
+            makeSegment(11, [[12.001, 45.001], [12.0012, 45.0018]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 100,
+                toNodeId: 201,
+                isTwoWay: false,
+                isAtoB: true,
+                isBtoA: false,
+            }),
+            // Closed 1-way left exit flare (Node 204 -> Node 100, digitized A=100 -> B=204, B->A drivable)
+            makeSegment(12, [[12.001, 45.001], [12.0008, 45.0018]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 100,
+                toNodeId: 204,
+                isTwoWay: false,
+                isAtoB: false,
+                isBtoA: true,
+                hasClosures: true,
+            }),
+            // Roundabout ring (counter-clockwise 201 -> 202 -> 203 -> 204 -> 201)
+            makeSegment(20, [[12.0012, 45.0018], [12.0012, 45.0022]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 201,
+                toNodeId: 202,
+                isTwoWay: false,
+                isAtoB: true,
+                isBtoA: false,
+                junctionId: 500,
+            }),
+            makeSegment(21, [[12.0012, 45.0022], [12.0008, 45.0022]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 202,
+                toNodeId: 203,
+                isTwoWay: false,
+                isAtoB: true,
+                isBtoA: false,
+                junctionId: 500,
+            }),
+            makeSegment(22, [[12.0008, 45.0022], [12.0008, 45.0018]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 203,
+                toNodeId: 204,
+                isTwoWay: false,
+                isAtoB: true,
+                isBtoA: false,
+                junctionId: 500,
+            }),
+            makeSegment(23, [[12.0008, 45.0018], [12.0012, 45.0018]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 204,
+                toNodeId: 201,
+                isTwoWay: false,
+                isAtoB: true,
+                isBtoA: false,
+                junctionId: 500,
+            }),
+            // North-east exit road
+            makeSegment(30, [[12.0012, 45.0022], [12.002, 45.003]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 202,
+                toNodeId: 300,
+                isTwoWay: true,
+                isAtoB: true,
+                isBtoA: true,
+            }),
+        ];
+
+        const nodesList: WmeNode[] = [
+            makeNode(100, 12.001, 45.001, [1, 2, 11, 12]),
+            makeNode(101, 12.001, 44.999, [1]),
+            makeNode(102, 12.0014, 45.0011, [2]),
+            makeNode(201, 12.0012, 45.0018, [11, 20, 23]),
+            makeNode(202, 12.0012, 45.0022, [20, 21, 30]),
+            makeNode(203, 12.0008, 45.0022, [21, 22]),
+            makeNode(204, 12.0008, 45.0018, [12, 22, 23]),
+            makeNode(300, 12.002, 45.003, [30]),
+        ];
+
+        const streetsList: Street[] = [
+            makeStreet(1, "Approach S"),
+            makeStreet(2, "East Stub"),
+            makeStreet(11, "Entry Flare"),
+            makeStreet(12, "Exit Flare"),
+            makeStreet(20, "Roundabout"),
+            makeStreet(21, "Roundabout"),
+            makeStreet(22, "Roundabout"),
+            makeStreet(23, "Roundabout"),
+            makeStreet(30, "Exit NE"),
+        ];
+
+        const mkClosure = (
+            overrides: Partial<RoadClosure> & { fromNodeClosed?: boolean; toNodeClosed?: boolean }
+        ): RoadClosure =>
+            ({
+                id: "rc-flare",
+                segmentId: 12,
+                isForward: false,
+                isPermanent: false,
+                startDate: "2026-10-01 00:00",
+                endDate: "2027-05-31 23:59",
+                status: "ACTIVE",
+                description: "Exit flare work",
+                trafficEventId: null,
+                attributions: [],
+                modificationData: { createdBy: null, createdOn: null, updatedBy: null, updatedOn: null },
+                ...overrides,
+            }) as RoadClosure;
+
+        const mkSdk = (closures: RoadClosure[]): AsyncWmeSDK =>
+            ({
+                DataModel: {
+                    Segments: { getAll: async () => segs },
+                    Nodes: { getAll: async () => nodesList },
+                    Turns: { getAll: async () => [], isTurnAllowed: async () => true },
+                    RoadClosures: { getAll: async () => closures },
+                    TurnClosures: { getAll: async () => [] },
+                    Streets: { getAll: async () => streetsList },
+                    Countries: { getTopCountry: async () => ({ isLeftHandTraffic: false }) },
+                    PermanentHazards: { getAll: async () => [] },
+                },
+                Settings: { getUserSettings: async () => ({ isImperial: false }) },
+                Map: { getMapExtent: async () => [12.0, 44.9985, 12.0025, 45.0035] },
+                LayerSwitcher: { getWMELayerVisibility: async () => true },
+            }) as unknown as AsyncWmeSDK;
+
+        // Case A: SDK closures expose fromNodeClosed directly
+        const sdkGraph = await buildRoadGraphFromSDK(
+            mkSdk([
+                mkClosure({ id: "rc-12-rev", segmentId: 12, isForward: false, fromNodeClosed: false }),
+                mkClosure({ id: "rc-12-fwd-wrongway", segmentId: 12, isForward: true, status: "ACTIVE", fromNodeClosed: true }),
+                mkClosure({ id: "rc-11-unverified", segmentId: 11, isForward: true, status: "UNVERIFIED", fromNodeClosed: true }),
+                mkClosure({ id: "rc-11-scheduled", segmentId: 11, isForward: true, status: "NOT_STARTED", fromNodeClosed: true }),
+            ]),
+            null
+        );
+        assertEqual(sdkGraph.closedNodeIds.has(100), false, "SDK: Node 100 is not closed by non-drivable or inactive closures");
+        assertEqual(sdkGraph.closedNodeIds.has(204), false, "SDK: Node 204 remains open");
+        assertEqual(sdkGraph.edges.get("12:R")!.isClosed, true, "SDK: Drivable 1-way exit flare 12:R is closed");
+        assertEqual(sdkGraph.edges.get("11:F")!.isClosed, false, "SDK: Open entry flare 11:F remains open");
+        const sdkRoute = findRoute(sdkGraph, "1:R", "30:F", new Map());
+        assertOk(sdkRoute, "SDK: Legal route from southern approach to NE exit is found");
+        assertEqual(sdkRoute.terminalBug, null, "SDK: No false-positive terminal bug at Node 100");
+        assertEqual(sdkRoute.routeEdgeIds.join(","), "1:R,11:F,20:F,30:F", "SDK: Routes smoothly via entry flare and roundabout");
+
+        // Case B: Legacy W.model.roadClosures fallback with non-drivable, UNVERIFIED, NOT_STARTED, active:false & stale entries
+        const legacyW = {
+            model: {
+                roadClosures: {
+                    getObjectArray: () => [
+                        {
+                            attributes: {
+                                id: "rc-12-rev",
+                                segID: 12,
+                                forward: false,
+                                fromNodeClosed: false,
+                                closureStatus: "ACTIVE",
+                                startDate: "2026-10-01 00:00",
+                                endDate: "2027-05-31 23:59",
+                            },
+                        },
+                        {
+                            attributes: {
+                                id: "rc-12-fwd-wrongway",
+                                segID: 12,
+                                forward: true,
+                                fromNodeClosed: true,
+                                closureStatus: "ACTIVE",
+                                startDate: "2026-10-01 00:00",
+                                endDate: "2027-05-31 23:59",
+                            },
+                        },
+                        {
+                            attributes: {
+                                id: "rc-11-unverified",
+                                segID: 11,
+                                forward: true,
+                                fromNodeClosed: true,
+                                closureStatus: "UNVERIFIED",
+                                startDate: "2026-10-01 00:00",
+                                endDate: "2027-05-31 23:59",
+                            },
+                        },
+                        {
+                            attributes: {
+                                id: "rc-11-scheduled",
+                                segID: 11,
+                                forward: true,
+                                fromNodeClosed: true,
+                                closureStatus: "NOT_STARTED",
+                                startDate: "2026-10-01 00:00",
+                                endDate: "2027-05-31 23:59",
+                            },
+                        },
+                        {
+                            attributes: {
+                                id: "rc-11-inactive",
+                                segID: 11,
+                                forward: true,
+                                fromNodeClosed: true,
+                                active: false,
+                                startDate: "2026-10-01 00:00",
+                                endDate: "2027-05-31 23:59",
+                            },
+                        },
+                        {
+                            attributes: {
+                                id: "rc-11-stale",
+                                segID: 11,
+                                forward: true,
+                                fromNodeClosed: true,
+                                closureStatus: "ACTIVE",
+                                startDate: "2026-10-01 00:00",
+                                endDate: "2027-05-31 23:59",
+                            },
+                        },
+                    ],
+                },
+            },
+        };
+        const legacyGraph = await buildRoadGraphFromSDK(
+            mkSdk([
+                mkClosure({ id: "rc-12-rev", segmentId: 12, isForward: false }),
+                mkClosure({ id: "rc-12-fwd-wrongway", segmentId: 12, isForward: true, status: "ACTIVE" }),
+                mkClosure({ id: "rc-11-unverified", segmentId: 11, isForward: true, status: "UNVERIFIED" }),
+                mkClosure({ id: "rc-11-scheduled", segmentId: 11, isForward: true, status: "NOT_STARTED" }),
+            ]),
+            null,
+            legacyW
+        );
+        assertEqual(legacyGraph.closedNodeIds.has(100), false, "W fallback: Node 100 is not closed by inactive/stale/wrong-way closures");
+        assertEqual(legacyGraph.closedNodeIds.has(204), false, "W fallback: Node 204 remains open");
+        assertEqual(legacyGraph.edges.get("12:R")!.isClosed, true, "W fallback: Drivable 1-way exit flare 12:R is closed");
+        assertEqual(legacyGraph.edges.get("11:F")!.isClosed, false, "W fallback: Open entry flare 11:F remains open");
+        const legacyRoute = findRoute(legacyGraph, "1:R", "30:F", new Map());
+        assertOk(legacyRoute, "W fallback: Legal route from southern approach to NE exit is found");
+        assertEqual(legacyRoute.terminalBug, null, "W fallback: No false-positive terminal bug at Node 100");
+        assertEqual(legacyRoute.routeEdgeIds.join(","), "1:R,11:F,20:F,30:F", "W fallback: Routes smoothly via entry flare and roundabout");
+
+        console.log("PASS: Test 28 — Roundabout 1-way exit flare + inactive/against-traffic closures do not trigger false node closures");
+    }
+
+    // 29. Custom evalTimestamp is session-only and never persisted or loaded from storage
+    {
+        const serialized = serializePersistedSettings({
+            ...DEFAULT_SIM_SETTINGS,
+            maxWazers: 64,
+            evalTimestamp: "2026-11-28T19:14",
+        });
+        assertEqual(
+            serialized.includes("evalTimestamp"),
+            false,
+            "serializePersistedSettings omits evalTimestamp from saved JSON"
+        );
+        const parsedBack = JSON.parse(serialized) as Record<string, unknown>;
+        assertEqual(parsedBack.maxWazers, 64, "serializePersistedSettings preserves other settings");
+
+        const loadedLegacy = parsePersistedSettings(
+            '{"maxWazers":24,"evalTimestamp":"2026-11-28T19:14"}'
+        );
+        assertEqual(loadedLegacy.maxWazers, 24, "parsePersistedSettings keeps saved maxWazers");
+        assertEqual(
+            loadedLegacy.evalTimestamp,
+            null,
+            "parsePersistedSettings resets legacy persisted evalTimestamp to null"
+        );
+
+        const loadedNull = parsePersistedSettings(null);
+        assertEqual(loadedNull.evalTimestamp, null, "parsePersistedSettings(null) defaults evalTimestamp to null");
+        const loadedInvalid = parsePersistedSettings("{invalid");
+        assertEqual(loadedInvalid.evalTimestamp, null, "parsePersistedSettings('{invalid') defaults evalTimestamp to null");
+
+        console.log("PASS: Test 29 — Custom evalTimestamp is session-only and stripped on load/save");
     }
 
     console.log("ALL SIMWAZE TESTS PASSED");

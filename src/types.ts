@@ -30,6 +30,31 @@ export const DEFAULT_SIM_SETTINGS: SimSettings = {
     evalTimestamp: null,
 };
 
+export type PersistedSimSettings = Omit<SimSettings, "evalTimestamp">;
+
+export function parsePersistedSettings(raw: string | null): SimSettings {
+    if (!raw) return { ...DEFAULT_SIM_SETTINGS };
+    try {
+        const parsed = JSON.parse(raw) as Partial<SimSettings> | null;
+        if (!parsed || typeof parsed !== "object") {
+            return { ...DEFAULT_SIM_SETTINGS };
+        }
+        return {
+            ...DEFAULT_SIM_SETTINGS,
+            ...parsed,
+            evalTimestamp: null,
+        };
+    } catch {
+        return { ...DEFAULT_SIM_SETTINGS };
+    }
+}
+
+export function serializePersistedSettings(settings: SimSettings): string {
+    const { evalTimestamp: _omit, ...persisted } = settings;
+    void _omit;
+    return JSON.stringify(persisted satisfies PersistedSimSettings);
+}
+
 export type BugKind =
     | "DISCONNECTED_NODE"
     | "DISALLOWED_TURN"

@@ -446,16 +446,14 @@ export function isClosureActiveAt(closure: ClosureLike, evalDt: EvalDateTime): b
     if (
         closure.status === "FAILED" ||
         closure.status === "SUSPENDED" ||
+        closure.status === "UNVERIFIED" ||
         closure.status === "FINISHED_EARLY_DUE_TO_DELETION" ||
         closure.status === "FINISHED_EARLY_DUE_TO_OVERLAPPING_CLOSURES"
     ) {
         return false;
     }
 
-    const statusLiveActive =
-        closure.status === "ACTIVE" ||
-        closure.status === "UNVERIFIED" ||
-        closure.status === "UNKNOWN";
+    const statusLiveActive = closure.status === "ACTIVE";
 
     const startBound = parseClosureDate(closure.startDate, false);
     const endBound = parseClosureDate(closure.endDate, true);

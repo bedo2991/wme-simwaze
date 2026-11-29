@@ -53,6 +53,7 @@ export interface NodeClosureInput {
     isForward: boolean;
     fromNodeClosed: boolean;
     toNodeClosed?: boolean;
+    active?: boolean;
     status: RoadClosure["status"];
     startDate: string | null;
     endDate: string | null;
@@ -180,6 +181,7 @@ export function extractLegacyWNodeClosures(explicitW?: unknown): NodeClosureInpu
             try {
                 if (!item || typeof item !== "object") continue;
                 const itemRec = item as Record<string, unknown>;
+                if (itemRec.state === "Delete" || itemRec.isDeleted === true) continue;
                 const attrs = (
                     typeof itemRec.attributes === "object" && itemRec.attributes !== null
                         ? itemRec.attributes
@@ -187,6 +189,12 @@ export function extractLegacyWNodeClosures(explicitW?: unknown): NodeClosureInpu
                 ) as Record<string, unknown>;
 
                 if (typeof attrs.closureType === "string" && attrs.closureType !== "SEGMENT") {
+                    continue;
+                }
+                if (
+                    (Number(attrs.fromSegID) > 0 && Number(attrs.toSegID) > 0) ||
+                    Number(attrs.nodeConnID) > 0
+                ) {
                     continue;
                 }
                 const fromNodeClosed = attrs.fromNodeClosed === true;
@@ -204,13 +212,24 @@ export function extractLegacyWNodeClosures(explicitW?: unknown): NodeClosureInpu
                           : null;
                 if (isForward === null) continue;
 
+                const active =
+                    typeof attrs.active === "boolean"
+                        ? attrs.active
+                        : typeof itemRec.active === "boolean"
+                          ? itemRec.active
+                          : undefined;
+
                 const id = attrs.id != null ? String(attrs.id) : undefined;
                 const status = (
-                    typeof attrs.closureStatus === "string"
+                    typeof attrs.closureStatus === "string" && attrs.closureStatus
                         ? attrs.closureStatus
-                        : typeof attrs.status === "string"
+                        : typeof attrs.status === "string" && attrs.status
                           ? attrs.status
-                          : "ACTIVE"
+                          : active === true
+                            ? "ACTIVE"
+                            : active === false
+                              ? "NOT_STARTED"
+                              : "UNKNOWN"
                 ) as RoadClosure["status"];
                 const startDate = typeof attrs.startDate === "string" ? attrs.startDate : null;
                 const endDate = typeof attrs.endDate === "string" ? attrs.endDate : null;
@@ -221,6 +240,7 @@ export function extractLegacyWNodeClosures(explicitW?: unknown): NodeClosureInpu
                     isForward,
                     fromNodeClosed,
                     toNodeClosed,
+                    ...(active !== undefined ? { active } : {}),
                     status,
                     startDate,
                     endDate,
@@ -417,6 +437,13 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
 
     const evalDt = resolveEvalDateTime(raw.evalTimestamp, raw.nowMs);
 
+    const closuresLayerOff =
+        raw.closuresLayerVisible === false &&
+        raw.roadClosures.length === 0 &&
+        raw.turnClosures.length === 0;
+    const missingRoadClosureRecords = Boolean(raw.roadClosuresFailed) || closuresLayerOff;
+    const missingTurnClosureRecords = Boolean(raw.turnClosuresFailed) || closuresLayerOff;
+
     // Index active road closures by directed edge ID for the selected timestamp
     const closedEdges = new Set<string>();
     const segmentsWithClosureRecords = new Set<number>();
@@ -455,9 +482,22 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
         for (const nc of raw.nodeClosures) {
             const segId = Number(nc.segmentId);
             if (!Number.isFinite(segId) || segId <= 0) continue;
-            segmentsWithClosureRecords.add(segId);
-            const refClosure = (nc.id ? sdkClosureById.get(nc.id) : undefined) ?? nc;
-            if (!isClosureActiveAt(refClosure, evalDt)) continue;
+            if (!evalDt.isCustom && nc.active === false) continue;
+
+            const edgeDirKey = `${segId}:${nc.isForward ? "F" : "R"}`;
+            if (!missingRoadClosureRecords) {
+                if (nc.id && sdkClosureById.size > 0 && !sdkClosureById.has(nc.id)) {
+                    continue;
+                }
+                const refClosure = (nc.id ? sdkClosureById.get(nc.id) : undefined) ?? nc;
+                if (!isClosureActiveAt(refClosure, evalDt)) continue;
+                if (!closedEdges.has(edgeDirKey)) continue;
+            } else {
+                segmentsWithClosureRecords.add(segId);
+                if (!isClosureActiveAt(nc, evalDt)) continue;
+                closedEdges.add(edgeDirKey);
+            }
+
             pendingNodeClosures.push({
                 segmentId: segId,
                 isForward: Boolean(nc.isForward),
@@ -478,13 +518,6 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
         if (!isClosureActiveAt(tc, evalDt)) continue;
         closedTurns.add(`${fromId}->${toId}`);
     }
-
-    const closuresLayerOff =
-        raw.closuresLayerVisible === false &&
-        raw.roadClosures.length === 0 &&
-        raw.turnClosures.length === 0;
-    const missingRoadClosureRecords = Boolean(raw.roadClosuresFailed) || closuresLayerOff;
-    const missingTurnClosureRecords = Boolean(raw.turnClosuresFailed) || closuresLayerOff;
 
     const directTurnsByKey = new Map<string, Turn>();
     const pathTurns: Turn[] = [];
@@ -533,37 +566,6 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
     const cosLat = Math.max(0.1, Math.cos(refLat * DEG_TO_RAD));
     const metersPerDegLon = METERS_PER_DEG_LAT * cosLat;
 
-    const closedNodeIds = new Set<number>();
-    const closedNodeSourceSeg = new Map<number, number>();
-    if (!evalDt.isCustom) {
-        for (const n of raw.nodes) {
-            if ((n as unknown as Record<string, unknown>).isClosed === true) {
-                closedNodeIds.add(n.id);
-            }
-        }
-    }
-    for (const pnc of pendingNodeClosures) {
-        const seg = segById.get(pnc.segmentId);
-        if (!seg) continue;
-        if (pnc.fromNodeClosed) {
-            const nid = pnc.isForward ? seg.fromNodeId : seg.toNodeId;
-            if (nid != null) {
-                closedNodeIds.add(nid);
-                if (!closedNodeSourceSeg.has(nid)) {
-                    closedNodeSourceSeg.set(nid, seg.id);
-                }
-            }
-        }
-        if (pnc.toNodeClosed) {
-            const nid = pnc.isForward ? seg.toNodeId : seg.fromNodeId;
-            if (nid != null) {
-                closedNodeIds.add(nid);
-                if (!closedNodeSourceSeg.has(nid)) {
-                    closedNodeSourceSeg.set(nid, seg.id);
-                }
-            }
-        }
-    }
 
     for (const n of raw.nodes) {
         let totalLanes = 0;
@@ -828,7 +830,7 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
             ) {
                 spawnWeight *= profile.isHighwaySpawn ? 2.5 : 1.6;
             }
-            if (isClosed || (fromNodeId != null && closedNodeIds.has(fromNodeId))) {
+            if (isClosed) {
                 spawnWeight = 0;
             }
 
@@ -915,6 +917,45 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
 
         createDirectedEdge(true, fwdAllowed);
         createDirectedEdge(false, revAllowed);
+    }
+
+    const closedNodeIds = new Set<number>();
+    const closedNodeSourceSeg = new Map<number, number>();
+    if (!evalDt.isCustom) {
+        for (const n of raw.nodes) {
+            if ((n as unknown as Record<string, unknown>).isClosed === true) {
+                closedNodeIds.add(n.id);
+            }
+        }
+    }
+    for (const pnc of pendingNodeClosures) {
+        const closedEdgeId = `${pnc.segmentId}:${pnc.isForward ? "F" : "R"}`;
+        const closedEdge = edges.get(closedEdgeId);
+        if (!closedEdge || !closedEdge.isDrivableDirection || !closedEdge.isClosed) {
+            continue;
+        }
+        if (!closedEdges.has(closedEdgeId)) {
+            continue;
+        }
+        if (pnc.fromNodeClosed && closedEdge.fromNodeId != null) {
+            closedNodeIds.add(closedEdge.fromNodeId);
+            if (!closedNodeSourceSeg.has(closedEdge.fromNodeId)) {
+                closedNodeSourceSeg.set(closedEdge.fromNodeId, closedEdge.segmentId);
+            }
+        }
+        if (pnc.toNodeClosed && closedEdge.toNodeId != null) {
+            closedNodeIds.add(closedEdge.toNodeId);
+            if (!closedNodeSourceSeg.has(closedEdge.toNodeId)) {
+                closedNodeSourceSeg.set(closedEdge.toNodeId, closedEdge.segmentId);
+            }
+        }
+    }
+    if (closedNodeIds.size > 0) {
+        for (const edge of edgeList) {
+            if (edge.fromNodeId != null && closedNodeIds.has(edge.fromNodeId)) {
+                edge.spawnWeight = 0;
+            }
+        }
     }
 
     // Build legal & diagnostic node transitions (including roundabout PathTurns)

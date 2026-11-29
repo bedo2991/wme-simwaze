@@ -6,7 +6,13 @@ import { buildRoadGraphFromSDK, invalidateFallbackTurnCache } from "./src/graph"
 import { SimCanvasRenderer } from "./src/renderer";
 import { ScreensaverController } from "./src/screensaver";
 import { TrafficSimulator } from "./src/simulator";
-import { DEFAULT_SIM_SETTINGS, MIN_SIM_ZOOM, SimSettings } from "./src/types";
+import {
+    DEFAULT_SIM_SETTINGS,
+    MIN_SIM_ZOOM,
+    parsePersistedSettings,
+    serializePersistedSettings,
+    SimSettings,
+} from "./src/types";
 import { SimSidebarUI } from "./src/ui";
 
 declare const GM_info: {
@@ -20,12 +26,15 @@ const STORAGE_KEY_SETTINGS = "wme-simwaze-settings";
 function loadSettings(): SimSettings {
     try {
         const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
-        if (!raw) return { ...DEFAULT_SIM_SETTINGS };
-        const parsed = JSON.parse(raw) as Partial<SimSettings>;
-        return {
-            ...DEFAULT_SIM_SETTINGS,
-            ...parsed,
-        };
+        const loaded = parsePersistedSettings(raw);
+        if (raw && raw.includes('"evalTimestamp"')) {
+            try {
+                localStorage.setItem(STORAGE_KEY_SETTINGS, serializePersistedSettings(loaded));
+            } catch {
+                // Ignore storage write errors during legacy migration
+            }
+        }
+        return loaded;
     } catch {
         return { ...DEFAULT_SIM_SETTINGS };
     }
@@ -43,7 +52,7 @@ function flushSavedSettings(): void {
     const toWrite = pendingSaveSettings;
     pendingSaveSettings = null;
     try {
-        localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(toWrite));
+        localStorage.setItem(STORAGE_KEY_SETTINGS, serializePersistedSettings(toWrite));
     } catch (err) {
         console.debug("SimWaze: Failed to save settings:", err);
     }
