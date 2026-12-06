@@ -70,6 +70,7 @@ export interface RawGraphInput {
     isImperial: boolean;
     fallbackTurnAllowed?: Map<string, boolean>;
     viewportBBox?: [number, number, number, number] | null;
+    preCulled?: boolean;
     permanentHazards?: PermanentHazard[];
     evalTimestamp?: string | null;
     nowMs?: number;
@@ -85,6 +86,103 @@ const FALLBACK_TURN_CACHE = new Map<string, boolean>();
 
 export function invalidateFallbackTurnCache(): void {
     FALLBACK_TURN_CACHE.clear();
+}
+
+export function computeGraphCullBBox(
+    viewportBBox: readonly number[] | null | undefined
+): [number, number, number, number] | null {
+    if (!viewportBBox || viewportBBox.length < 4) return null;
+    const [west, south, east, north] = viewportBBox;
+    if (
+        !Number.isFinite(west) ||
+        !Number.isFinite(south) ||
+        !Number.isFinite(east) ||
+        !Number.isFinite(north)
+    ) {
+        return null;
+    }
+    const padLon = Math.max(0.022, (east - west) * 1.5);
+    const padLat = Math.max(0.018, (north - south) * 1.5);
+    return [west - padLon, south - padLat, east + padLon, north + padLat];
+}
+
+function segmentIntersectsCullBox(
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number
+): boolean {
+    const dx = bx - ax;
+    const dy = by - ay;
+    let t0 = 0;
+    let t1 = 1;
+    const checks: readonly [number, number][] = [
+        [-dx, ax - minX],
+        [dx, maxX - ax],
+        [-dy, ay - minY],
+        [dy, maxY - ay],
+    ];
+    for (const [p, q] of checks) {
+        if (Math.abs(p) < 1e-12) {
+            if (q < 0) return false;
+        } else {
+            const r = q / p;
+            if (p < 0) {
+                if (r > t1) return false;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return false;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    return t0 <= t1;
+}
+
+function coordsIntersectBBox(
+    coords: readonly number[][],
+    bbox: readonly [number, number, number, number]
+): boolean {
+    const [minX, minY, maxX, maxY] = bbox;
+    for (let i = 0; i < coords.length; i++) {
+        const pt = coords[i];
+        const x = pt[0];
+        const y = pt[1];
+        if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
+            return true;
+        }
+        if (i > 0) {
+            const prev = coords[i - 1];
+            if (segmentIntersectsCullBox(prev[0], prev[1], x, y, minX, minY, maxX, maxY)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function hazardIntersectsBBox(
+    h: PermanentHazard,
+    bbox: readonly [number, number, number, number],
+    hasKeptSegment: (segmentId: number) => boolean
+): boolean {
+    if (h.segmentId != null && hasKeptSegment(h.segmentId)) {
+        return true;
+    }
+    const [minX, minY, maxX, maxY] = bbox;
+    if (h.geometry.type === "Point") {
+        const [lon, lat] = h.geometry.coordinates;
+        return lon >= minX && lon <= maxX && lat >= minY && lat <= maxY;
+    }
+    if (h.geometry.type === "Polygon") {
+        const ring = h.geometry.coordinates[0] ?? [];
+        return ring.length > 0 && coordsIntersectBBox(ring, bbox);
+    }
+    return true;
 }
 
 export function getSegmentAllowedDirections(seg: Segment): {
@@ -261,8 +359,8 @@ export async function fetchRawGraphData(
     legacyW?: unknown
 ): Promise<RawGraphInput> {
     const [
-        segments,
-        nodes,
+        rawSegments,
+        rawNodes,
         turns,
         roadClosuresRes,
         turnClosuresRes,
@@ -270,7 +368,7 @@ export async function fetchRawGraphData(
         topCountry,
         userSettings,
         mapExtent,
-        permanentHazards,
+        rawHazards,
         closuresLayerVisible,
     ] = await Promise.all([
         wmeSDK.DataModel.Segments.getAll(),
@@ -294,16 +392,53 @@ export async function fetchRawGraphData(
     const sdkProvidesNodeClosures = hasSdkNodeClosureProperty(roadClosures);
     const nodeClosures = sdkProvidesNodeClosures ? [] : extractLegacyWNodeClosures(legacyW);
 
-    const turnLookup = new Set<string>();
-    for (const t of turns) {
-        if (!t.isPathTurn && !t.isJunctionBoxTurn && t.segmentPath.length === 0) {
-            turnLookup.add(turnKey(t.fromSegmentId, t.fromSegmentFwd, t.toSegmentId, t.toSegmentFwd));
-        }
-    }
+    const viewportBBox: [number, number, number, number] | null =
+        mapExtent && mapExtent.length >= 4
+            ? [mapExtent[0], mapExtent[1], mapExtent[2], mapExtent[3]]
+            : null;
+    const cullBBox = computeGraphCullBBox(viewportBBox);
+
+    const segments: Segment[] = cullBBox
+        ? rawSegments.filter(
+              (s: Segment) =>
+                  s.geometry?.coordinates && coordsIntersectBBox(s.geometry.coordinates, cullBBox)
+          )
+        : rawSegments;
 
     const segById = new Map<number, Segment>();
     for (const seg of segments) {
         segById.set(seg.id, seg);
+    }
+
+    const nodes: WmeNode[] = cullBBox
+        ? rawNodes.filter((n: WmeNode) => {
+              const c = n.geometry?.coordinates;
+              if (
+                  c &&
+                  c[0] >= cullBBox[0] &&
+                  c[0] <= cullBBox[2] &&
+                  c[1] >= cullBBox[1] &&
+                  c[1] <= cullBBox[3]
+              ) {
+                  return true;
+              }
+              return n.connectedSegmentIds.some((id: number) => segById.has(id));
+          })
+        : rawNodes;
+
+    const permanentHazards: PermanentHazard[] = cullBBox
+        ? rawHazards.filter((h: PermanentHazard) =>
+              hazardIntersectsBBox(h, cullBBox, (id) => segById.has(id))
+          )
+        : rawHazards;
+
+    const turnLookup = new Set<string>();
+    const directedEdgesWithTurnRecords = new Set<string>();
+    for (const t of turns) {
+        if (!t.isPathTurn && !t.isJunctionBoxTurn && t.segmentPath.length === 0) {
+            turnLookup.add(turnKey(t.fromSegmentId, t.fromSegmentFwd, t.toSegmentId, t.toSegmentFwd));
+            directedEdgesWithTurnRecords.add(`${t.fromSegmentId}:${t.fromSegmentFwd ? 1 : 0}`);
+        }
     }
 
     if (FALLBACK_TURN_CACHE.size > MAX_FALLBACK_TURN_CACHE_SIZE) {
@@ -325,6 +460,8 @@ export async function fetchRawGraphData(
 
         const isRoundaboutNode = segIds.some((id: number) => segById.get(id)?.junctionId != null);
         if (isRoundaboutNode) continue;
+
+        const allConnectedLoaded = segIds.every((id: number) => segById.has(id));
 
         for (const fromId of segIds) {
             const fromSeg = segById.get(fromId);
@@ -348,14 +485,21 @@ export async function fetchRawGraphData(
                 if (departDirs.length === 0) continue;
 
                 for (const fromFwd of arriveDirs) {
+                    const fromEdgeHasTurns =
+                        allConnectedLoaded &&
+                        directedEdgesWithTurnRecords.has(`${fromId}:${fromFwd ? 1 : 0}`);
                     for (const toFwd of departDirs) {
                         const k = turnKey(fromId, fromFwd, toId, toFwd);
                         if (turnLookup.has(k)) continue;
+                        if (fromEdgeHasTurns) {
+                            fallbackTurnAllowed.set(k, false);
+                            continue;
+                        }
                         const ck = `${node.id}|${k}`;
                         const cached = FALLBACK_TURN_CACHE.get(ck);
                         if (cached !== undefined) {
                             fallbackTurnAllowed.set(k, cached);
-                        } else if (missingChecks.length < 1500) {
+                        } else if (missingChecks.length < 800) {
                             missingChecks.push({
                                 key: k,
                                 cacheKey: ck,
@@ -388,11 +532,6 @@ export async function fetchRawGraphData(
         );
     }
 
-    const viewportBBox: [number, number, number, number] | null =
-        mapExtent && mapExtent.length >= 4
-            ? [mapExtent[0], mapExtent[1], mapExtent[2], mapExtent[3]]
-            : null;
-
     return {
         segments,
         nodes,
@@ -404,6 +543,7 @@ export async function fetchRawGraphData(
         isImperial: Boolean(userSettings?.isImperial),
         fallbackTurnAllowed,
         viewportBBox,
+        preCulled: Boolean(cullBBox),
         permanentHazards,
         evalTimestamp,
         closuresLayerVisible,
@@ -532,6 +672,13 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
         }
     }
 
+    const cullBBox = raw.preCulled ? null : computeGraphCullBBox(raw.viewportBBox);
+    const inputSegments = cullBBox
+        ? raw.segments.filter(
+              (s) => s.geometry?.coordinates && coordsIntersectBBox(s.geometry.coordinates, cullBBox)
+          )
+        : raw.segments;
+
     let minLon = Infinity;
     let minLat = Infinity;
     let maxLon = -Infinity;
@@ -541,7 +688,7 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
     const roundaboutNodeIds = new Set<number>();
     const segById = new Map<number, Segment>();
 
-    for (const seg of raw.segments) {
+    for (const seg of inputSegments) {
         loadedSegIds.add(seg.id);
         segById.set(seg.id, seg);
         if (seg.junctionId != null) {
@@ -556,6 +703,27 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
         }
     }
 
+    const inputNodes = cullBBox
+        ? raw.nodes.filter((n) => {
+              const c = n.geometry?.coordinates;
+              if (
+                  c &&
+                  c[0] >= cullBBox[0] &&
+                  c[0] <= cullBBox[2] &&
+                  c[1] >= cullBBox[1] &&
+                  c[1] <= cullBBox[3]
+              ) {
+                  return true;
+              }
+              return n.connectedSegmentIds.some((id) => loadedSegIds.has(id));
+          })
+        : raw.nodes;
+
+    const rawHazards = raw.permanentHazards ?? [];
+    const inputHazards = cullBBox
+        ? rawHazards.filter((h) => hazardIntersectsBBox(h, cullBBox, (id) => loadedSegIds.has(id)))
+        : rawHazards;
+
     const bounds: [number, number, number, number] | null =
         Number.isFinite(minLon) && Number.isFinite(maxLon)
             ? [minLon, minLat, maxLon, maxLat]
@@ -567,7 +735,7 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
     const metersPerDegLon = METERS_PER_DEG_LAT * cosLat;
 
 
-    for (const n of raw.nodes) {
+    for (const n of inputNodes) {
         let totalLanes = 0;
         for (const segId of n.connectedSegmentIds) {
             const s = segById.get(segId);
@@ -668,14 +836,14 @@ export function buildRoadGraphFromRawData(raw: RawGraphInput): RoadGraph {
     };
 
     // Pre-index Permanent Hazards once before constructing directed edges
-    const hazardIndex = buildHazardSpatialIndex(raw.permanentHazards ?? [], cosLat);
+    const hazardIndex = buildHazardSpatialIndex(inputHazards, cosLat);
 
     const edgesLeavingNode = new Map<number, DirectedEdge[]>();
     const edgesEnteringNode = new Map<number, DirectedEdge[]>();
     const drivableSegments: Segment[] = [];
     const normCoordsBySegId = new Map<number, [number, number][]>();
 
-    for (const seg of raw.segments) {
+    for (const seg of inputSegments) {
         if (!DRIVABLE_ROAD_TYPES.has(seg.roadType) || !seg.isDrivable) continue;
         const rawCoords = seg.geometry.coordinates;
         if (!rawCoords || rawCoords.length < 2) continue;

@@ -8,6 +8,7 @@ import {
     samplePolylineAt,
 } from "./geo";
 import {
+    computeGraphCullBBox,
     computeTurnDeflectionDeg,
     edgeDistanceMeters,
     edgeEndCoord,
@@ -318,8 +319,33 @@ export class TrafficSimulator {
         this.edgeOccupancy.clear();
         this.nodeCooldowns.clear();
 
+        const activeBox = computeGraphCullBBox(newGraph.viewportBBox);
+        if (activeBox) {
+            const [minLon, minLat, maxLon, maxLat] = activeBox;
+            let pWrite = 0;
+            for (let i = 0; i < this.particles.length; i++) {
+                const p = this.particles[i];
+                if (p.xLon >= minLon && p.xLon <= maxLon && p.yLat >= minLat && p.yLat <= maxLat) {
+                    this.particles[pWrite++] = p;
+                }
+            }
+            this.particles.length = pWrite;
+            if (this.particleOverwriteIdx >= this.particles.length) {
+                this.particleOverwriteIdx = 0;
+            }
+        }
+
         const surviving: WazerAgent[] = [];
         for (const w of this.wazers) {
+            if (
+                activeBox &&
+                (w.lon < activeBox[0] ||
+                    w.lon > activeBox[2] ||
+                    w.lat < activeBox[1] ||
+                    w.lat > activeBox[3])
+            ) {
+                continue;
+            }
             const edge = newGraph.edges.get(w.edgeId);
             if (!edge || (edge.isClosed && w.state === "CRUISING")) {
                 continue;

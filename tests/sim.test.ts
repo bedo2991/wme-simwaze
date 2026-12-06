@@ -21,6 +21,7 @@ import {
     buildRoadGraphFromSDK,
     extractLegacyWNodeClosures,
     hasSdkNodeClosureProperty,
+    invalidateFallbackTurnCache,
     RawGraphInput,
 } from "../src/graph";
 import { WME_ROAD_TYPE as ROAD_TYPE } from "../src/roadProfiles";
@@ -3828,6 +3829,174 @@ function baseRaw(overrides: Partial<RawGraphInput> = {}): RawGraphInput {
         assertEqual(loadedInvalid.evalTimestamp, null, "parsePersistedSettings('{invalid') defaults evalTimestamp to null");
 
         console.log("PASS: Test 29 — Custom evalTimestamp is session-only and stripped on load/save");
+    }
+
+    // 30. Viewport culling drops stray distant segments/Wazers & scopes turn inference per incoming edge
+    {
+        invalidateFallbackTurnCache();
+        let isTurnAllowedFromSeg1 = 0;
+        let isTurnAllowedFromSeg3 = 0;
+        const areaASegments: Segment[] = [
+            makeSegment(1, [[10.921, 50.691], [10.922, 50.691]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 1,
+                toNodeId: 2,
+                isTwoWay: true,
+                isAtoB: true,
+                isBtoA: true,
+            }),
+            makeSegment(2, [[10.922, 50.691], [10.923, 50.691]], {
+                roadType: ROAD_TYPE.PRIMARY_STREET,
+                fromNodeId: 2,
+                toNodeId: 3,
+                isTwoWay: true,
+                isAtoB: true,
+                isBtoA: true,
+            }),
+            makeSegment(3, [[10.922, 50.691], [10.922, 50.692]], {
+                roadType: ROAD_TYPE.STREET,
+                fromNodeId: 2,
+                toNodeId: 4,
+                isTwoWay: true,
+                isAtoB: true,
+                isBtoA: true,
+            }),
+            // Stray segment ~11.6 km away retained from a previous Issue Tracker location
+            makeSegment(999, [[11.080, 50.750], [11.082, 50.751]], {
+                roadType: ROAD_TYPE.STREET,
+                fromNodeId: 9990,
+                toNodeId: 9991,
+                isTwoWay: true,
+                isAtoB: true,
+                isBtoA: true,
+            }),
+        ];
+        const areaANodes: WmeNode[] = [
+            makeNode(1, 10.921, 50.691, [1]),
+            makeNode(2, 10.922, 50.691, [1, 2, 3]),
+            makeNode(3, 10.923, 50.691, [2]),
+            makeNode(4, 10.922, 50.692, [3]),
+            makeNode(9990, 11.080, 50.750, [999]),
+            makeNode(9991, 11.082, 50.751, [999]),
+        ];
+        const sdkAreaA = {
+            DataModel: {
+                Segments: { getAll: async () => areaASegments },
+                Nodes: { getAll: async () => areaANodes },
+                Turns: {
+                    getAll: async () => [
+                        makeTurn(1, true, 2, true, true),
+                        makeTurn(2, false, 1, false, true),
+                    ],
+                    isTurnAllowed: async (args: { fromSegmentId: number }) => {
+                        if (args.fromSegmentId === 1) {
+                            isTurnAllowedFromSeg1++;
+                            return false;
+                        }
+                        if (args.fromSegmentId === 3) {
+                            isTurnAllowedFromSeg3++;
+                            return true;
+                        }
+                        return false;
+                    },
+                },
+                RoadClosures: { getAll: async () => [] },
+                TurnClosures: { getAll: async () => [] },
+                Streets: {
+                    getAll: async () => [
+                        makeStreet(1, "Area A Main"),
+                        makeStreet(2, "Area A East"),
+                        makeStreet(3, "Area A Side"),
+                        makeStreet(999, "Far Stray St"),
+                    ],
+                },
+                Countries: { getTopCountry: async () => ({ isLeftHandTraffic: false }) },
+                PermanentHazards: { getAll: async () => [] },
+            },
+            Settings: { getUserSettings: async () => ({ isImperial: false }) },
+            Map: { getMapExtent: async () => [10.920, 50.690, 10.925, 50.693] },
+            LayerSwitcher: { getWMELayerVisibility: async () => true },
+        } as unknown as AsyncWmeSDK;
+
+        const graphA = await buildRoadGraphFromSDK(sdkAreaA, null);
+        assertEqual(
+            isTurnAllowedFromSeg1,
+            0,
+            "Skips Turns.isTurnAllowed RPCs for incoming edge 1:F already present in Turns.getAll()"
+        );
+        assertOk(
+            isTurnAllowedFromSeg3 > 0,
+            "Still queries Turns.isTurnAllowed for unpopulated incoming side-street edge 3:R"
+        );
+        assertEqual(
+            graphA.edges.has("999:F"),
+            false,
+            "Stray segment 11.6 km away is culled outside expanded viewport"
+        );
+        assertEqual(
+            graphA.nodes.has(9990),
+            false,
+            "Stray distant node outside expanded viewport is culled"
+        );
+        const trans1F = graphA.outgoing.get("1:F") ?? [];
+        const to2F = trans1F.find((t) => t.toEdgeId === "2:F");
+        const to3F = trans1F.find((t) => t.toEdgeId === "3:F");
+        assertEqual(to2F?.isLegal, true, "Allowed turn 1:F -> 2:F from Turns.getAll() stays legal");
+        assertEqual(
+            to3F?.isLegal,
+            false,
+            "Omitted turn 1:F -> 3:F from populated incoming arm 1:F is inferred disallowed"
+        );
+        assertEqual(
+            to3F?.bugKind,
+            "DISALLOWED_TURN",
+            "Omitted turn 1:F -> 3:F carries DISALLOWED_TURN diagnostic kind"
+        );
+        const trans3R = graphA.outgoing.get("3:R") ?? [];
+        assertEqual(
+            trans3R.find((t) => t.toEdgeId === "1:R")?.isLegal,
+            true,
+            "Side-street turn 3:R -> 1:R remains legal when arm 3:R had no Turns.getAll() rows"
+        );
+        assertEqual(
+            trans3R.find((t) => t.toEdgeId === "2:F")?.isLegal,
+            true,
+            "Side-street turn 3:R -> 2:F remains legal when arm 3:R had no Turns.getAll() rows"
+        );
+
+        // Jumping to distant Area B despawns Area A Wazers even if Area B has a segment reusing ID 1
+        const sim = new TrafficSimulator({ ...DEFAULT_SIM_SETTINGS, maxWazers: 10 });
+        sim.setGraph(graphA);
+        const spawnedA = sim.spawnSpecificWazer("1:F", "2:F");
+        assertOk(spawnedA, "Wazer spawns in Area A");
+        assertEqual(sim.getWazers().length, 1, "One Wazer active in Area A");
+
+        const graphB = buildRoadGraphFromRawData(
+            baseRaw({
+                segments: [
+                    makeSegment(1, [[11.501, 51.101], [11.502, 51.101]], {
+                        roadType: ROAD_TYPE.PRIMARY_STREET,
+                        fromNodeId: 5001,
+                        toNodeId: 5002,
+                        isTwoWay: true,
+                    }),
+                ],
+                nodes: [
+                    makeNode(5001, 11.501, 51.101, [1]),
+                    makeNode(5002, 11.502, 51.101, [1]),
+                ],
+                streets: [makeStreet(1, "Area B St")],
+                viewportBBox: [11.500, 51.100, 11.505, 51.103],
+            })
+        );
+        sim.setGraph(graphB);
+        assertEqual(
+            sim.getWazers().length,
+            0,
+            "Off-screen Area A Wazer is despawned immediately when jumping to distant Area B"
+        );
+
+        console.log("PASS: Test 30 — Viewport culling & zero-RPC turn lookup prevent cross-area lag");
     }
 
     console.log("ALL SIMWAZE TESTS PASSED");

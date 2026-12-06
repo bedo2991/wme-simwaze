@@ -208,7 +208,7 @@ async function initScript(): Promise<void> {
             isRebuilding = false;
             if (rebuildQueued && canDisplayWazers()) {
                 rebuildQueued = false;
-                void rebuildGraph();
+                scheduleGraphRebuild(120);
             } else {
                 rebuildQueued = false;
             }
@@ -316,7 +316,7 @@ async function initScript(): Promise<void> {
     });
     wmeSDK.Events.on({
         eventName: "wme-map-data-loaded",
-        eventHandler: () => scheduleGraphRebuild(200),
+        eventHandler: () => scheduleGraphRebuild(220),
     });
 
     for (const editEvent of [
@@ -346,7 +346,7 @@ async function initScript(): Promise<void> {
         eventHandler: () => scheduleGraphRebuild(150),
     });
 
-    for (const modelName of ["roadClosures", "segments"] as const) {
+    for (const modelName of ["roadClosures"] as const) {
         try {
             await wmeSDK.Events.trackDataModelEvents({ dataModelName: modelName });
         } catch (err) {
@@ -403,14 +403,14 @@ async function initScript(): Promise<void> {
         eventName: "wme-map-move-end",
         eventHandler: () => {
             syncMapProjection();
-            scheduleGraphRebuild(280);
+            scheduleGraphRebuild(220);
         },
     });
     wmeSDK.Events.on({
         eventName: "wme-map-zoom-changed",
         eventHandler: () => {
             syncMapProjection();
-            scheduleGraphRebuild(280);
+            scheduleGraphRebuild(220);
         },
     });
     wmeSDK.Events.on({
